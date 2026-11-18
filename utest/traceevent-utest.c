@@ -26,6 +26,7 @@
 
 #include "event-parse.h"
 #include "trace-seq.h"
+#include "kbuffer.h"
 
 #define TRACEEVENT_SUITE	"traceevent library"
 
@@ -715,6 +716,105 @@ static void test_btf_read(void)
 	CU_TEST(strcmp(s->buffer, expected) == 0);
 }
 
+#define KBUF_SUBBUF_SIZE	4096
+#define KBUF_HDR_SIZE		16	/* 8 byte timestamp + 8 byte commit */
+#define KBUF_MISSING_EVENTS	(1ULL << 31)
+#define KBUF_MISSING_STORED	(1ULL << 30)
+#define KBUF_COMMIT_MASK	((1ULL << 27) - 1)
+#define KBUF_GUARD		0xdeadbeefdeadbeefULL
+
+/*
+ * Create a sub-buffer with @data_size bytes of 8 byte events, and the
+ * missed events flag set. If @lost is non-negative, it is stored after
+ * the events.
+ */
+static void kbuf_fill_subbuf(void *subbuf, unsigned int data_size, long long lost)
+{
+	uint64_t commit = data_size | KBUF_MISSING_EVENTS;
+	uint32_t one = 1;
+	bool big_endian = *(uint8_t *)&one == 0;
+	unsigned int i;
+
+	memset(subbuf, 0, KBUF_SUBBUF_SIZE);
+	*(uint64_t *)subbuf = 1000;
+
+	for (i = 0; i < data_size; i += 8) {
+		/* type_len = 1 (4 bytes of data), time delta = 1 */
+		uint32_t type_len_ts = big_endian ? (1 << 27) | 1 : (1 << 5) | 1;
+		uint32_t payload = i;
+
+		memcpy(subbuf + KBUF_HDR_SIZE + i, &type_len_ts, 4);
+		memcpy(subbuf + KBUF_HDR_SIZE + i + 4, &payload, 4);
+	}
+
+	if (lost >= 0) {
+		*(uint64_t *)(subbuf + KBUF_HDR_SIZE + data_size) = lost;
+		commit |= KBUF_MISSING_STORED;
+	}
+	*(uint64_t *)(subbuf + 8) = commit;
+}
+
+static void test_kbuffer_read_buffer_missed(unsigned int data_size, long long lost,
+					    bool expect_stored)
+{
+	struct kbuffer *kbuf;
+	uint64_t commit;
+	void *src, *dst;
+	int ret;
+
+	kbuf = kbuffer_alloc(KBUFFER_LSIZE_8, KBUFFER_ENDIAN_SAME_AS_HOST);
+	CU_TEST(kbuf != NULL);
+	src = malloc(KBUF_SUBBUF_SIZE);
+	/* Add a guard after the sub-buffer to detect writes beyond it */
+	dst = malloc(KBUF_SUBBUF_SIZE + sizeof(uint64_t));
+	CU_TEST(src != NULL && dst != NULL);
+	if (!kbuf || !src || !dst)
+		goto out;
+
+	kbuf_fill_subbuf(src, data_size, lost);
+	memset(dst, 0, KBUF_SUBBUF_SIZE);
+	*(uint64_t *)(dst + KBUF_SUBBUF_SIZE) = KBUF_GUARD;
+
+	ret = kbuffer_load_subbuffer(kbuf, src);
+	CU_TEST(ret == 0);
+	CU_TEST(kbuffer_missed_events(kbuf) == (lost >= 0 ? lost : -1));
+
+	ret = kbuffer_read_buffer(kbuf, dst, KBUF_SUBBUF_SIZE);
+	CU_TEST(ret == (int)data_size);
+
+	/* Nothing may be written past the end of the buffer */
+	CU_TEST(*(uint64_t *)(dst + KBUF_SUBBUF_SIZE) == KBUF_GUARD);
+
+	commit = *(uint64_t *)(dst + 8);
+	CU_TEST((commit & KBUF_COMMIT_MASK) == data_size);
+	CU_TEST((commit & KBUF_MISSING_EVENTS) != 0);
+	CU_TEST(!!(commit & KBUF_MISSING_STORED) == expect_stored);
+	/* Only the commit size and flags may be set */
+	CU_TEST((commit & ~(KBUF_COMMIT_MASK | KBUF_MISSING_EVENTS |
+			    KBUF_MISSING_STORED)) == 0);
+
+	/* The copy must be loadable and keep the missed events */
+	ret = kbuffer_load_subbuffer(kbuf, dst);
+	CU_TEST(ret == 0);
+	CU_TEST(kbuffer_missed_events(kbuf) == (expect_stored ? lost : -1));
+ out:
+	kbuffer_free(kbuf);
+	free(src);
+	free(dst);
+}
+
+static void test_kbuffer_read_buffer_missed_full(void)
+{
+	/* A full sub-buffer has no room to store the missed events count */
+	test_kbuffer_read_buffer_missed(KBUF_SUBBUF_SIZE - KBUF_HDR_SIZE, -1, false);
+}
+
+static void test_kbuffer_read_buffer_missed_stored(void)
+{
+	/* With enough room, the missed events count is stored */
+	test_kbuffer_read_buffer_missed(KBUF_SUBBUF_SIZE - KBUF_HDR_SIZE - 80, 42, true);
+}
+
 static int test_suite_destroy(void)
 {
 	tep_free(test_tep);
@@ -784,4 +884,8 @@ void test_traceevent_lib(void)
 		    test_parse_dma_addr);
 	CU_add_test(suite, "read BTF",
 		    test_btf_read);
+	CU_add_test(suite, "kbuffer read buffer with missed events, full",
+		    test_kbuffer_read_buffer_missed_full);
+	CU_add_test(suite, "kbuffer read buffer with missed events, stored",
+		    test_kbuffer_read_buffer_missed_stored);
 }
