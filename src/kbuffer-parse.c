@@ -955,6 +955,7 @@ kbuffer_raw_get(struct kbuffer *kbuf, void *subbuf, struct kbuffer_raw_info *inf
  */
 int kbuffer_read_buffer(struct kbuffer *kbuf, void *buffer, int len)
 {
+	unsigned long long commit;
 	unsigned long long ts;
 	unsigned int type_len_ts;
 	bool do_swap = false;
@@ -1010,6 +1011,8 @@ int kbuffer_read_buffer(struct kbuffer *kbuf, void *buffer, int len)
 
 	write_4(do_swap, buffer + kbuf->start, type_len_ts);
 
+	commit = len;
+
 	/*
 	 * If reading the first event and there are lost events, add it
 	 * to the buffer.
@@ -1024,7 +1027,8 @@ int kbuffer_read_buffer(struct kbuffer *kbuf, void *buffer, int len)
 		else
 			word_size = sizeof(cnt_4);
 
-		if (len + kbuf->start <= word_size + buf_len) {
+		/* Only store the count if there's room for it */
+		if (kbuf->start + len + word_size <= buf_len) {
 			if (word_size == sizeof(cnt_8)) {
 				cnt_8 = kbuf->lost_events;
 				write_8(do_swap, buffer + len + kbuf->start, cnt_8);
@@ -1032,16 +1036,16 @@ int kbuffer_read_buffer(struct kbuffer *kbuf, void *buffer, int len)
 				cnt_4 = kbuf->lost_events;
 				write_4(do_swap, buffer + len + kbuf->start, cnt_4);
 			}
-			len |= MISSING_STORED;
+			commit |= MISSING_STORED;
 		}
-		len |= MISSING_EVENTS;
+		commit |= MISSING_EVENTS;
 	}
 
 	/* Update the size */
 	if (kbuf->read_long == __read_long_8)
-		write_8(do_swap, buffer + 8, len);
+		write_8(do_swap, buffer + 8, commit);
 	else
-		write_4(do_swap, buffer + 8, len);
+		write_4(do_swap, buffer + 8, commit);
 
 	return last_next;
 }
