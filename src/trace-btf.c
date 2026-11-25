@@ -6,6 +6,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdbool.h>
 
 #include <linux/btf.h>
@@ -16,6 +17,15 @@
 
 struct btf_header;
 struct btf_type;
+
+/*
+ * Minimum length of a BTF header: all the fields that are used here.
+ * More fields can be added at the end of struct btf_header (the kernel
+ * added layout_off and layout_len), and the BTF of kernels that do not have
+ * them has a smaller header. Do not use sizeof(struct btf_header), as it
+ * depends on the version of the kernel headers this is built with.
+ */
+#define BTF_HDR_MIN_LEN	(offsetof(struct btf_header, str_len) + sizeof(__u32))
 
 struct tep_btf {
 	struct btf_header	*hdr;
@@ -257,9 +267,9 @@ static struct tep_btf *btf_init(void *raw_data, size_t data_size)
 		goto fail;
 	}
 
-	if (btf->hdr->hdr_len < sizeof(*btf->hdr)) {
+	if (btf->hdr->hdr_len < BTF_HDR_MIN_LEN) {
 		tep_warning("Header (%d) smaller than expected header %zd",
-			    btf->hdr->hdr_len, sizeof(*btf->hdr));
+			    btf->hdr->hdr_len, BTF_HDR_MIN_LEN);
 		goto fail;
 	}
 
